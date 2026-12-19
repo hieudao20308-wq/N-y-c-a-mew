@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""Entrypoint Docker FW Đậu Thần: sinh config từ biến môi trường rồi exec FW.
+
+Bắt buộc: ORIGIN_HOST (IP/domain server gốc).
+Tùy chọn: PORT hoặc LISTEN_PORT (mặc định 14445), ORIGIN_PORT (14445),
+PROXY_PROTOCOL (false), MAX_CONNECTIONS_PER_IP (15),
+MAX_NEW_CONNECTIONS_PER_IP_PER_MINUTE (20), WHITELIST (IP/CIDR cách nhau
+dấu phẩy), MAINTENANCE_WINDOWS (mặc định 03:30-03:35, trống để tắt),
+ALERT_WEBHOOK_URL, ALERT_EMAIL_TO/ALERT_SMTP_USER/ALERT_SMTP_PASSWORD,
+TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID.
+Panel/web tắt vì Altare free chỉ có 1 cổng TCP cho game.
+"""
+import json
+import os
+import sys
+from pathlib import Path
+
+
+def env_bool(name, default=False):
+    value = os.environ.get(name)
+    if value is None or value == "":
+        return default
+    return value.strip().lower() in ("1", "true", "yes", "on")
+
+
+def env_int(name, default):
+    value = os.environ.get(name)
+    return int(value) if value not in (None, "") else default
+
+
+def state_dir():
+    for candidate in ("/data", "/tmp"):
+        path = Path(candidate)
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+            probe = path / ".fw-write-test"
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink()
+            return path
+        except OSError:
+            continue
+    return Path("/tmp")
+
+
+def main():
+    origin_host = os.environ.get("ORIGIN_HOST", "").strip()
+    if not origin_host:
+        print("THIẾU ORIGIN_HOST: điền IP/domain server gốc trong biến môi trường",
+              file=sys.stderr, flush=True)
+        return 2
+
+    listen_port = env_int("LISTEN_PORT", env_int("PORT", 14445))
+    data = state_dir()
+    whitelist = [x.strip() for x in os.environ.get("WHITELIST", "").split(",")
+                 if x.strip()]
+    maintenance = os.environ.get("MAINTENANCE_WINDOWS", "03:30-03:35")
+    cfg = {
+        "listen_host": "0.0.0.0",
+        "listen_port": listen_port,
+        "origin_host": origin_host,
+        "origin_port": env_int("ORIGIN_PORT", 14445),
+        "proxy_protocol": env_bool("PROXY_PROTOCOL", False),
+        "strict_handshake": True,
+        "allow_websocket": True,
+        "max_connections_per_ip": env_int("MAX_CONNECTIONS_PER_IP", 15),
+        "max_new_connections_per_ip_per_minute": env_int(
+            "MAX_NEW_CONNECTIONS_PER_IP_PER_MINUTE", 20),
+        "ban_file": str(data / "fw-bans.json"),
+        "status_file": str(data / "fw-status.json"),
+        "status_interval_seconds": 60,
+        "panel_enabled": False,
+        "web_enabled": False,
+        "maintenance_windows": [x.strip() for x in maintenance.split(",")
+                                if x.strip()],
+        "whitelist": whitelist,
+        "alert_webhook_url": os.environ.get("ALERT_WEBHOOK_URL", ""),
+        "alert_email_to": os.environ.get("ALERT_EMAIL_TO", ""),
+        "alert_smtp_user": os.environ.get("ALERT_SMTP_USER", ""),
+        "alert_smtp_password": os.environ.get("ALERT_SMTP_PASSWORD", ""),
+        "telegram_bot_token": os.environ.get("TELEGRAM_BOT_TOKEN", ""),
+        "telegram_chat_id": os.environ.get("TELEGRAM_CHAT_ID", ""),
+    }
+    config_path = Path("/tmp/fw_config.json")
+    config_path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+    os.chmod(config_path, 0o600)
+    print(f"FW Đậu Thần nghe cổng {listen_port}, origin "
+          f"{origin_host}:{cfg['origin_port']}, PROXY "
+          f"{'bật' if cfg['proxy_protocol'] else 'tắt'}, state {data}",
+          flush=True)
+    os.execv(sys.executable,
+             [sys.executable, "/app/fw_dau_than.py", "--config", str(config_path)])
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
