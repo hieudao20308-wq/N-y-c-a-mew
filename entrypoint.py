@@ -49,7 +49,9 @@ def main():
               file=sys.stderr, flush=True)
         return 2
 
-    listen_port = env_int("LISTEN_PORT", env_int("PORT", 14445))
+    # Altare (GitHub runtime) tự cấp PORT và chỉ route cổng đó ra ngoài,
+    # nên PORT phải thắng LISTEN_PORT cũ còn sót trong biến môi trường.
+    listen_port = env_int("PORT", env_int("LISTEN_PORT", 14445))
     data = state_dir()
     whitelist = [x.strip() for x in os.environ.get("WHITELIST", "").split(",")
                  if x.strip()]
@@ -87,8 +89,11 @@ def main():
           f"{origin_host}:{cfg['origin_port']}, PROXY "
           f"{'bật' if cfg['proxy_protocol'] else 'tắt'}, state {data}",
           flush=True)
+    # fw_dau_than.py nằm cùng thư mục entrypoint: /app trong Docker,
+    # /home/container trên Altare GitHub runtime. Không hardcode /app.
+    fw_path = Path(__file__).resolve().parent / "fw_dau_than.py"
     os.execv(sys.executable,
-             [sys.executable, "/app/fw_dau_than.py", "--config", str(config_path)])
+             [sys.executable, str(fw_path), "--config", str(config_path)])
     return 0
 
 

@@ -1,8 +1,11 @@
 # FW Đậu Thần trên Altare free
 
 - Image: `fw-dau-than:latest` (linux/amd64, user `10001:10001`, không root)
-- Start command: để trống/mặc định (`python3 /app/entrypoint.py`)
-- Port: `14445/TCP` — cổng duy nhất, cho cả TCP thô và WebSocket WebGL
+- Start command: Docker để trống/mặc định (`python3 /app/entrypoint.py`);
+  Altare GitHub runtime dùng `python3 entrypoint.py` (không cần sed vá
+  đường dẫn, entrypoint tự tìm `fw_dau_than.py` cùng thư mục)
+- Port: cổng duy nhất cho cả TCP thô và WebSocket WebGL. Altare tự cấp
+  `PORT` và entrypoint ưu tiên `PORT` hơn `LISTEN_PORT`
 - Volume: `/data` (lưu IP khóa + trạng thái; không có volume vẫn chạy, state ở `/tmp`)
 - Panel/web tắt vì chỉ có 1 cổng.
 
@@ -15,7 +18,8 @@ Bắt buộc:
 Tùy chọn:
 
 - `ORIGIN_PORT=14445`
-- `LISTEN_PORT=14445` (hoặc `PORT` nếu Altare tự cấp)
+- `LISTEN_PORT=14445` (chỉ dùng khi không có `PORT`; Altare tự cấp `PORT`
+  thì cổng đó thắng)
 - `PROXY_PROTOCOL=false` — chỉ đặt `true` khi server gốc đã bật
   `fw.proxy.enabled=true` và tin IP của FW
 - `MAX_CONNECTIONS_PER_IP=15`
