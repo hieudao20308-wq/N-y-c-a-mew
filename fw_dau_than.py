@@ -195,6 +195,12 @@ class Config:
     daily_summary_file: str = ""
     # IP không bị giới hạn/khóa (ví dụ IP nhà của admin). CIDR cũng được.
     whitelist: list[str] = field(default_factory=list)
+    # Bọc nhiều IP gốc cùng lúc bằng một máy FW: mỗi đường thêm là một
+    # cổng nghe riêng trỏ về một IP gốc riêng, ví dụ
+    # [{"name": "server2", "listen_port": 14446,
+    #   "origin_host": "1.2.3.4", "origin_port": 14445}]
+    # Chung bộ lọc/khóa IP/panel/báo động với đường chính.
+    extra_routes: list = field(default_factory=list)
 
     def origin_list(self) -> list[tuple[str, int]]:
         if self.origins:
@@ -206,7 +212,9 @@ class Config:
         if not (1 <= self.listen_port <= 65535):
             raise SystemExit(f"listen_port không hợp lệ: {self.listen_port}")
         for host, port in self.origin_list():
-            if host in ("", "0.0.0.0"):
+            # Giá trị mẫu trong fw_config.example.json phải bị chặn ngay,
+            # không để FW chạy với IP/token ai cũng biết.
+            if host in ("", "0.0.0.0", "DIEN-IP-VPS-GOC-VAO-DAY"):
                 raise SystemExit("Chưa điền IP VPS gốc (origin_host/origins)")
             if not (1 <= port <= 65535):
                 raise SystemExit(f"Cổng VPS gốc không hợp lệ: {port}")
@@ -222,10 +230,27 @@ class Config:
                 ipaddress.ip_network(w, strict=False)
             except ValueError:
                 raise SystemExit(f"whitelist có IP/CIDR sai: {w}")
+        route_ports = set()
+        for route in self.extra_routes:
+            listen_port = int(route.get("listen_port", 0))
+            origin_port = int(route.get("origin_port", self.origin_port))
+            if not (1 <= listen_port <= 65535) or \
+                    listen_port == self.listen_port or \
+                    listen_port in route_ports:
+                raise SystemExit(
+                    f"extra_routes cổng nghe trùng/sai: {listen_port}")
+            if route.get("origin_host") in (
+                    None, "", "DIEN-IP-VPS-GOC-VAO-DAY"):
+                raise SystemExit("extra_routes thiếu origin_host")
+            if not (1 <= origin_port <= 65535):
+                raise SystemExit(
+                    f"extra_routes cổng gốc sai: {origin_port}")
+            route_ports.add(listen_port)
         if self.panel_enabled:
-            if len(self.panel_token) < 16:
+            if len(self.panel_token) < 16 or \
+                    self.panel_token == "DOI-TOKEN-DAI-IT-NHAT-16-KY-TU":
                 raise SystemExit("panel_token phải dài ít nhất 16 ký tự "
-                                 "khi bật panel")
+                                 "và không phải token mẫu khi bật panel")
             if not (1 <= self.panel_port <= 65535):
                 raise SystemExit(f"panel_port không hợp lệ: {self.panel_port}")
             if self.panel_port == self.listen_port:
@@ -1064,9 +1089,9 @@ class Firewall:
             return head + data
         return None
 
-    async def connect_origin(self):
+    async def connect_origin(self, origins=None):
         """Nối VPS gốc, máy chính chết thì thử máy dự phòng theo thứ tự."""
-        origins = self.cfg.origin_list()
+        origins = origins or self.cfg.origin_list()
         for index, (host, port) in enumerate(origins):
             try:
                 reader, writer = await asyncio.wait_for(
@@ -1086,7 +1111,8 @@ class Firewall:
         return None, None
 
     async def handle(self, reader: asyncio.StreamReader,
-                     writer: asyncio.StreamWriter) -> None:
+                     writer: asyncio.StreamWriter,
+                     route: dict | None = None) -> None:
         peer = writer.get_extra_info("peername") or ("?", 0)
         client_ip, client_port = str(peer[0]), int(peer[1])
         self._count("seen")
@@ -1123,11 +1149,17 @@ class Firewall:
                 self._count("drop_junk", client_ip)
                 self.guard.violation(client_ip)
                 return
-            origin_reader, origin_writer = await self.connect_origin()
+            route_origins = None
+            if route:
+                route_origins = [(str(route["origin_host"]),
+                                  int(route.get("origin_port",
+                                                self.cfg.origin_port)))]
+            origin_reader, origin_writer = await self.connect_origin(
+                route_origins)
             if origin_writer is None:
                 self.stats["origin_down"] += 1
                 log.error("Không nối được VPS gốc nào trong %s",
-                          self.cfg.origin_list())
+                          route_origins or self.cfg.origin_list())
                 return
             self.total_active += 1
             self.guard.connected(client_ip)
@@ -1684,6 +1716,10 @@ class Firewall:
                 {"ip": ip, "blocked": count}
                 for ip, count in self.web_offenders.most_common(5)],
             "origin_slow": self.origin_slow,
+            "extra_routes": [
+                {"name": r.get("name", "route"),
+                 "listen_port": int(r.get("listen_port", 0))}
+                for r in self.cfg.extra_routes],
         }
 
     async def handle_panel(self, reader: asyncio.StreamReader,
@@ -1941,6 +1977,20 @@ async def main() -> None:
              cfg.listen_host, cfg.listen_port,
              ", ".join(f"{h}:{p}" for h, p in cfg.origin_list()),
              "bật" if cfg.proxy_protocol else "tắt")
+    route_servers = []
+    for route in cfg.extra_routes:
+        def make_handler(r=route):
+            async def handler(reader, writer):
+                await fw.handle(reader, writer, route=r)
+            return handler
+        route_server = await asyncio.start_server(
+            make_handler(), cfg.listen_host, int(route["listen_port"]),
+            backlog=1024, reuse_address=True)
+        route_servers.append(route_server)
+        log.info("FW đường %s nghe %s:%d -> gốc %s:%d",
+                 route.get("name", "route"), cfg.listen_host,
+                 int(route["listen_port"]), route["origin_host"],
+                 int(route.get("origin_port", cfg.origin_port)))
     stats_task = asyncio.create_task(fw.stats_loop())
     panel_server = None
     if cfg.panel_enabled:
@@ -1997,6 +2047,9 @@ async def main() -> None:
         await stop.wait()
     finally:
         stats_task.cancel()
+        for route_server in route_servers:
+            route_server.close()
+            await route_server.wait_closed()
         if web_server is not None:
             web_server.close()
             await web_server.wait_closed()
