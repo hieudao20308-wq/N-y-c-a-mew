@@ -2088,6 +2088,7 @@ async def main() -> None:
                  int(route["listen_port"]), route["origin_host"],
                  int(route.get("origin_port", cfg.origin_port)))
     stats_task = asyncio.create_task(fw.stats_loop())
+    fw._ensure_origin_pool()
     panel_server = None
     if cfg.panel_enabled:
         panel_server = await asyncio.start_server(
