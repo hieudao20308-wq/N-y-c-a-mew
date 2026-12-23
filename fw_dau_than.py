@@ -34,6 +34,7 @@ import logging
 import os
 import signal
 import smtplib
+import socket
 import ssl
 import sys
 import time
@@ -48,6 +49,24 @@ log = logging.getLogger("fw-dau-than")
 
 # Gói handshake đầu tiên của client NRO: cmd -27 (0xE5), size 0.
 HANDSHAKE = bytes([0xE5, 0x00, 0x00])
+
+
+def tune_socket(writer) -> None:
+    """Tắt Nagle + đệm lớn: gói game nhỏ đi ngay, không chờ gom gói.
+
+    Nagle mặc định có thể giữ gói nhỏ tới ~40ms chờ ACK, đó là độ trễ
+    cộng thêm lớn nhất FW tự gây ra. Bật TCP_NODELAY cả hai đầu
+    (client <-> FW <-> máy gốc) cho gói đi thẳng.
+    """
+    try:
+        sock = writer.transport.get_extra_info("socket")
+        if sock is None:
+            return
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1024 * 1024)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024 * 1024)
+    except (OSError, AttributeError):
+        pass
 
 
 @dataclass
@@ -1102,6 +1121,7 @@ class Firewall:
                     reader, writer = await asyncio.wait_for(
                         asyncio.open_connection(host, port),
                         self.cfg.origin_connect_timeout_seconds)
+                    tune_socket(writer)
                     if index > 0:
                         self.stats["origin_failover"] += 1
                         log.warning("VPS gốc chính không nối được, "
@@ -1121,6 +1141,7 @@ class Firewall:
                      writer: asyncio.StreamWriter,
                      route: dict | None = None) -> None:
         peer = writer.get_extra_info("peername") or ("?", 0)
+        tune_socket(writer)
         client_ip, client_port = str(peer[0]), int(peer[1])
         self._count("seen")
         try:
@@ -1239,13 +1260,18 @@ class Firewall:
         async def copy(src, dst, is_upload: bool) -> str:
             try:
                 while True:
-                    try:
-                        data = await asyncio.wait_for(src.read(256 * 1024), 5)
-                    except asyncio.TimeoutError:
-                        if idle_limit > 0 and \
-                                time.monotonic() - last_activity[0] > idle_limit:
-                            return "idle"
-                        continue
+                    if idle_limit > 0:
+                        try:
+                            data = await asyncio.wait_for(
+                                src.read(256 * 1024), 5)
+                        except asyncio.TimeoutError:
+                            if time.monotonic() - last_activity[0] > idle_limit:
+                                return "idle"
+                            continue
+                    else:
+                        # Không idle timeout: đọc thẳng, không dựng timer
+                        # cho từng gói, gói tới là chuyển ngay.
+                        data = await src.read(256 * 1024)
                     if not data:
                         return "closed"
                     last_activity[0] = time.monotonic()
