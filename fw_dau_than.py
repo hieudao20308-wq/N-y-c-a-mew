@@ -495,7 +495,10 @@ class IpGuard:
         tighten = (self.attack_mode and self.cfg.attack_mode_enabled) \
             or self.origin_slow
         def limit(value: int, floor: int) -> int:
-            return max(floor, value // 2) if tighten else value
+            # Nhiều tiến trình: chia giới hạn cho từng tiến trình để
+            # tổng trần vẫn đúng cấu hình, không nhân đôi theo workers.
+            per_worker = max(1, -(-value // max(1, self.cfg.workers)))
+            return max(floor, per_worker // 2) if tighten else per_worker
         if self.active[ip] >= limit(self.cfg.max_connections_per_ip, 2):
             self._violation(ip, now)
             return "too_many_concurrent"
@@ -1277,7 +1280,8 @@ class Firewall:
                 # Bảo trì: người đang chơi giữ nguyên, người mới chưa vào.
                 self._count("drop_maintenance", client_ip)
                 return
-            if self.total_active >= self.cfg.max_connections_total:
+            if self.total_active >= -(-self.cfg.max_connections_total
+                                       // max(1, self.cfg.workers)):
                 self._count("drop_total_cap", client_ip)
                 return
             reason = self.guard.check_new_connection(client_ip)
@@ -2007,7 +2011,7 @@ class Firewall:
             "origins": [f"{h}:{p}" for h, p in self.cfg.origin_list()],
         }
         try:
-            tmp = self.cfg.status_file + ".tmp"
+            tmp = f"{self.cfg.status_file}.tmp{os.getpid()}"
             Path(tmp).write_text(json.dumps(data, ensure_ascii=False, indent=2),
                                  encoding="utf-8")
             os.replace(tmp, self.cfg.status_file)
