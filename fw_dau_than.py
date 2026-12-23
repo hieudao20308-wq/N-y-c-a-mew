@@ -1169,11 +1169,11 @@ class Firewall:
         """Giữ sẵn vài kết nối tới máy gốc chính, bù lại khi bị lấy."""
         host, port = self.cfg.origin_list()[0]
         while True:
-            # Bỏ kết nối hồ đã cũ quá 60s hoặc đã đóng phía gốc.
+            # Bỏ kết nối hồ đã cũ quá 20s hoặc đã đóng phía gốc.
             now = time.monotonic()
             fresh = []
             for reader, writer, created in self._origin_pool:
-                if writer.is_closing() or now - created > 60:
+                if writer.is_closing() or now - created > 20:
                     writer.close()
                 else:
                     fresh.append((reader, writer, created))
@@ -1201,12 +1201,34 @@ class Firewall:
         now = time.monotonic()
         while self._origin_pool:
             reader, writer, created = self._origin_pool.pop()
-            if not writer.is_closing() and now - created <= 60:
-                self.stats["origin_pool_hit"] += 1
-                if self._origin_pool_wake is not None:
-                    self._origin_pool_wake.set()
-                return reader, writer
-            writer.close()
+            if writer.is_closing() or now - created > 20:
+                writer.close()
+                continue
+            # Máy gốc có thể đã đóng kết nối hồ đang chờ (idle timeout):
+            # liếc thử, thấy đóng hoặc có dữ liệu lạ thì bỏ, lấy cái khác.
+            try:
+                fd = os.dup(writer.transport.get_extra_info("socket").fileno())
+                probe = socket.socket(fileno=fd)
+                try:
+                    peeked = probe.recv(
+                        1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+                finally:
+                    probe.close()
+                if peeked == b"":
+                    writer.close()
+                    continue
+            except BlockingIOError:
+                pass  # Chưa có dữ liệu, kết nối còn sống.
+            except (OSError, AttributeError):
+                writer.close()
+                continue
+            else:
+                writer.close()
+                continue
+            self.stats["origin_pool_hit"] += 1
+            if self._origin_pool_wake is not None:
+                self._origin_pool_wake.set()
+            return reader, writer
         return None, None
 
     async def connect_origin(self, origins=None):
