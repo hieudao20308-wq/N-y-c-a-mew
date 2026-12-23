@@ -63,6 +63,14 @@ def tune_socket(writer) -> None:
         if sock is None:
             return
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        # ACK ngay, không giữ ACK làm đầu bên kia chờ gom gói.
+        if hasattr(socket, "TCP_QUICKACK"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_QUICKACK, 1)
+        # Trần đệm chờ gửi 128KB: tải data lớn không phình đệm gây
+        # bufferbloat, gói game nhỏ chen qua vẫn nhanh.
+        if hasattr(socket, "TCP_NOTSENT_LOWAT"):
+            sock.setsockopt(socket.IPPROTO_TCP,
+                            socket.TCP_NOTSENT_LOWAT, 128 * 1024)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
         # Điện thoại rớt mạng/NAT treo: dò sau 60s im lặng, 3 lần cách
         # 10s không trả thì cắt, khỏi giữ slot người chơi ma.
@@ -2085,7 +2093,7 @@ async def main() -> None:
     fw = Firewall(cfg)
     fw.config_path = args.config
     server = await asyncio.start_server(fw.handle, cfg.listen_host, cfg.listen_port,
-                                        backlog=1024, reuse_address=True)
+                                        backlog=4096, reuse_address=True)
     log.info("FW nghe %s:%d -> VPS gốc %s (PROXY protocol: %s)",
              cfg.listen_host, cfg.listen_port,
              ", ".join(f"{h}:{p}" for h, p in cfg.origin_list()),
@@ -2098,7 +2106,7 @@ async def main() -> None:
             return handler
         route_server = await asyncio.start_server(
             make_handler(), cfg.listen_host, int(route["listen_port"]),
-            backlog=1024, reuse_address=True)
+            backlog=4096, reuse_address=True)
         route_servers.append(route_server)
         log.info("FW đường %s nghe %s:%d -> gốc %s:%d",
                  route.get("name", "route"), cfg.listen_host,
@@ -2133,7 +2141,7 @@ async def main() -> None:
             ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         web_server = await asyncio.start_server(
             fw.handle_web, cfg.web_listen_host, cfg.web_listen_port,
-            backlog=1024, reuse_address=True, ssl=ssl_ctx)
+            backlog=4096, reuse_address=True, ssl=ssl_ctx)
         log.info("Lá chắn website nghe %s:%d (%s) -> web gốc %s:%d",
                  cfg.web_listen_host, cfg.web_listen_port,
                  "HTTPS" if ssl_ctx else "HTTP",
