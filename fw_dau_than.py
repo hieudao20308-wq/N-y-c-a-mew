@@ -63,6 +63,13 @@ def tune_socket(writer) -> None:
         if sock is None:
             return
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        # Điện thoại rớt mạng/NAT treo: dò sau 60s im lặng, 3 lần cách
+        # 10s không trả thì cắt, khỏi giữ slot người chơi ma.
+        if hasattr(socket, "TCP_KEEPIDLE"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 60)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1024 * 1024)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024 * 1024)
     except (OSError, AttributeError):
@@ -785,6 +792,7 @@ class Firewall:
         self._health_checked_at = 0.0
         self._origin_pool: list[tuple] = []
         self._origin_pool_task = None
+        self._origin_pool_wake = None
         self._attack_started_at: float | None = None
         self._attack_peak_junk = 0
         self.config_path: str | None = None
@@ -1144,7 +1152,14 @@ class Firewall:
                         (reader, writer, time.monotonic()))
                 except (OSError, asyncio.TimeoutError):
                     break
-            await asyncio.sleep(2)
+            # Bị lấy kết nối là bù ngay, không chờ hết nhịp 2s.
+            if self._origin_pool_wake is None:
+                self._origin_pool_wake = asyncio.Event()
+            try:
+                await asyncio.wait_for(self._origin_pool_wake.wait(), 2)
+            except asyncio.TimeoutError:
+                pass
+            self._origin_pool_wake.clear()
 
     def _take_pooled_origin(self):
         now = time.monotonic()
@@ -1152,6 +1167,8 @@ class Firewall:
             reader, writer, created = self._origin_pool.pop()
             if not writer.is_closing() and now - created <= 60:
                 self.stats["origin_pool_hit"] += 1
+                if self._origin_pool_wake is not None:
+                    self._origin_pool_wake.set()
                 return reader, writer
             writer.close()
         return None, None
