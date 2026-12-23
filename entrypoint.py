@@ -65,6 +65,7 @@ def build_config(origin_host, listen_port, data):
         "origin_health_check_seconds": env_int(
             "ORIGIN_HEALTH_CHECK_SECONDS", 30),
         "origin_pool_size": env_int("ORIGIN_POOL_SIZE", 4),
+        "workers": env_int("FW_WORKERS", 2),
         "attack_report_file": str(data / "fw-attack-report.jsonl"),
         "daily_summary_file": str(data / "fw-daily-summary.jsonl"),
         "panel_enabled": False,

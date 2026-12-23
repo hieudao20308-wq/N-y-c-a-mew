@@ -101,6 +101,10 @@ class Config:
     strict_handshake: bool = True
     allow_websocket: bool = True
     max_connections_total: int = 1000
+    # Số tiến trình FW cùng nghe một cổng (SO_REUSEPORT), hệ điều hành
+    # chia kết nối mới. VPS nhiều nhân đặt bằng số nhân. Khóa IP đồng
+    # bộ qua ban_file. 1 = một tiến trình như cũ.
+    workers: int = 1
     max_connections_per_ip: int = 15  # 10 acc/IP o server + du 5 cho reconnect
     max_new_connections_per_ip_per_minute: int = 20
     # Giới hạn theo dải mạng: chống botnet nhiều IP cùng một dải.
@@ -263,6 +267,8 @@ class Config:
                      "violations_to_ban", "ban_seconds"):
             if getattr(self, name) <= 0:
                 raise SystemExit(f"{name} phải lớn hơn 0")
+        if not (1 <= self.workers <= 16):
+            raise SystemExit(f"workers phải từ 1 đến 16: {self.workers}")
         for w in self.whitelist:
             try:
                 ipaddress.ip_network(w, strict=False)
@@ -336,6 +342,8 @@ class IpGuard:
         self.unban_callbacks: list = []
         self.blocklist: list = []
         self._blocklist_mtime = 0.0
+        self._ban_mtime = 0.0
+        self._ban_checked_at = 0.0
         self.whitelist = [ipaddress.ip_network(w, strict=False)
                           for w in cfg.whitelist]
         self._load_bans()
@@ -388,6 +396,25 @@ class IpGuard:
         bits = 24 if addr.version == 4 else 64
         return str(ipaddress.ip_network(f"{ip}/{bits}", strict=False))
 
+    def reload_bans_if_changed(self) -> None:
+        """Nhiều tiến trình FW: tiến trình khác khóa IP thì nạp ngay.
+
+        Kiểm tra file tối đa 2 giây một lần, chỉ nạp khi file đổi.
+        """
+        if not self.cfg.ban_file or self.cfg.workers <= 1:
+            return
+        now = time.monotonic()
+        if now - self._ban_checked_at < 2:
+            return
+        self._ban_checked_at = now
+        try:
+            mtime = os.path.getmtime(self.cfg.ban_file)
+        except OSError:
+            return
+        if mtime != self._ban_mtime:
+            self._ban_mtime = mtime
+            self._load_bans()
+
     def _load_bans(self) -> None:
         if not self.cfg.ban_file:
             return
@@ -436,7 +463,7 @@ class IpGuard:
                         if now_mono - last <= 86400},
         }
         try:
-            tmp = self.cfg.ban_file + ".tmp"
+            tmp = f"{self.cfg.ban_file}.tmp{os.getpid()}"
             Path(tmp).write_text(json.dumps(data), encoding="utf-8")
             os.replace(tmp, self.cfg.ban_file)
         except OSError as exc:
@@ -451,6 +478,7 @@ class IpGuard:
 
     def check_new_connection(self, ip: str) -> str | None:
         """Trả lý do chặn, hoặc None nếu được vào. Ghi nhận kết nối mới."""
+        self.reload_bans_if_changed()
         if self.is_whitelisted(ip):
             return None
         if self.is_blocklisted(ip):
@@ -2092,8 +2120,10 @@ async def main() -> None:
     cfg = Config.load(args.config)
     fw = Firewall(cfg)
     fw.config_path = args.config
+    reuse_port = cfg.workers > 1 and hasattr(socket, "SO_REUSEPORT")
     server = await asyncio.start_server(fw.handle, cfg.listen_host, cfg.listen_port,
-                                        backlog=4096, reuse_address=True)
+                                        backlog=4096, reuse_address=True,
+                                        reuse_port=reuse_port)
     log.info("FW nghe %s:%d -> VPS gốc %s (PROXY protocol: %s)",
              cfg.listen_host, cfg.listen_port,
              ", ".join(f"{h}:{p}" for h, p in cfg.origin_list()),
@@ -2106,7 +2136,7 @@ async def main() -> None:
             return handler
         route_server = await asyncio.start_server(
             make_handler(), cfg.listen_host, int(route["listen_port"]),
-            backlog=4096, reuse_address=True)
+            backlog=4096, reuse_address=True, reuse_port=reuse_port)
         route_servers.append(route_server)
         log.info("FW đường %s nghe %s:%d -> gốc %s:%d",
                  route.get("name", "route"), cfg.listen_host,
@@ -2189,7 +2219,57 @@ async def main() -> None:
         log.info("FW đã dừng")
 
 
+def run_supervisor(workers: int) -> int:
+    """Đẻ N tiến trình FW cùng cổng, tiến trình chết thì dựng lại."""
+    import subprocess
+    env = dict(os.environ, FW_WORKER_CHILD="1")
+    children = []
+    stopping = False
+
+    def spawn():
+        return subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__)] + sys.argv[1:],
+            env=env)
+
+    def handle_signal(signum, frame):
+        nonlocal stopping
+        stopping = True
+        for child in children:
+            if child.poll() is None:
+                child.terminate()
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, handle_signal)
+    children = [spawn() for _ in range(workers)]
+    print(f"FW chạy {workers} tiến trình cùng cổng", flush=True)
+    while not stopping:
+        time.sleep(1)
+        for i, child in enumerate(children):
+            if child.poll() is not None and not stopping:
+                print(f"Tiến trình FW {i} chết (mã {child.returncode}), "
+                      "dựng lại", flush=True)
+                children[i] = spawn()
+    for child in children:
+        try:
+            child.wait(timeout=10)
+        except Exception:
+            child.kill()
+    return 0
+
+
 if __name__ == "__main__":
+    # Đọc trước workers trong config để quyết định đẻ tiến trình con.
+    _workers = 1
+    if os.environ.get("FW_WORKER_CHILD") != "1" and "--config" in sys.argv:
+        try:
+            _cfg_path = sys.argv[sys.argv.index("--config") + 1]
+            _workers = int(json.loads(
+                Path(_cfg_path).read_text(encoding="utf-8")
+            ).get("workers", 1))
+        except (OSError, ValueError, IndexError):
+            _workers = 1
+    if _workers > 1:
+        sys.exit(run_supervisor(_workers))
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
