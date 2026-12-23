@@ -108,6 +108,10 @@ class Config:
     ban_seconds: int = 300
     first_packet_timeout_seconds: float = 5.0
     origin_connect_timeout_seconds: float = 5.0
+    # Hồ kết nối mở sẵn tới máy gốc chính: handshake qua là dùng ngay,
+    # không chờ thêm một vòng nối TCP (SG->Đức ~180ms). Rác không bao
+    # giờ được cấp kết nối trong hồ. 0 = tắt.
+    origin_pool_size: int = 4
     # File lưu IP đang khóa để khởi động lại FW không mất. Trống = không lưu.
     ban_file: str = ""
     # File JSON trạng thái (online, thống kê, IP khóa) ghi định kỳ.
@@ -779,6 +783,8 @@ class Firewall:
         self.panel_failures: dict[str, list[float]] = defaultdict(list)
         self.origin_health = {"up": None, "latency_ms": None}
         self._health_checked_at = 0.0
+        self._origin_pool: list[tuple] = []
+        self._origin_pool_task = None
         self._attack_started_at: float | None = None
         self._attack_peak_junk = 0
         self.config_path: str | None = None
@@ -1108,6 +1114,48 @@ class Firewall:
             return head + data
         return None
 
+    def _ensure_origin_pool(self) -> None:
+        if self.cfg.origin_pool_size <= 0:
+            return
+        if self._origin_pool_task is None or self._origin_pool_task.done():
+            self._origin_pool_task = asyncio.create_task(
+                self._origin_pool_loop())
+
+    async def _origin_pool_loop(self) -> None:
+        """Giữ sẵn vài kết nối tới máy gốc chính, bù lại khi bị lấy."""
+        host, port = self.cfg.origin_list()[0]
+        while True:
+            # Bỏ kết nối hồ đã cũ quá 60s hoặc đã đóng phía gốc.
+            now = time.monotonic()
+            fresh = []
+            for reader, writer, created in self._origin_pool:
+                if writer.is_closing() or now - created > 60:
+                    writer.close()
+                else:
+                    fresh.append((reader, writer, created))
+            self._origin_pool = fresh
+            while len(self._origin_pool) < self.cfg.origin_pool_size:
+                try:
+                    reader, writer = await asyncio.wait_for(
+                        asyncio.open_connection(host, port),
+                        self.cfg.origin_connect_timeout_seconds)
+                    tune_socket(writer)
+                    self._origin_pool.append(
+                        (reader, writer, time.monotonic()))
+                except (OSError, asyncio.TimeoutError):
+                    break
+            await asyncio.sleep(2)
+
+    def _take_pooled_origin(self):
+        now = time.monotonic()
+        while self._origin_pool:
+            reader, writer, created = self._origin_pool.pop()
+            if not writer.is_closing() and now - created <= 60:
+                self.stats["origin_pool_hit"] += 1
+                return reader, writer
+            writer.close()
+        return None, None
+
     async def connect_origin(self, origins=None):
         """Nối VPS gốc, máy chính chết thì thử máy dự phòng theo thứ tự.
 
@@ -1115,6 +1163,11 @@ class Firewall:
         thoáng qua không làm người chơi thật bị đá oan.
         """
         origins = origins or self.cfg.origin_list()
+        if origins == self.cfg.origin_list():
+            self._ensure_origin_pool()
+            reader, writer = self._take_pooled_origin()
+            if writer is not None:
+                return reader, writer
         for index, (host, port) in enumerate(origins):
             for attempt in range(2):
                 try:
