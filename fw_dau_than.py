@@ -1090,24 +1090,31 @@ class Firewall:
         return None
 
     async def connect_origin(self, origins=None):
-        """Nối VPS gốc, máy chính chết thì thử máy dự phòng theo thứ tự."""
+        """Nối VPS gốc, máy chính chết thì thử máy dự phòng theo thứ tự.
+
+        Mỗi gốc thử lại 1 lần sau 0,3s: origin vừa restart hoặc rớt gói
+        thoáng qua không làm người chơi thật bị đá oan.
+        """
         origins = origins or self.cfg.origin_list()
         for index, (host, port) in enumerate(origins):
-            try:
-                reader, writer = await asyncio.wait_for(
-                    asyncio.open_connection(host, port),
-                    self.cfg.origin_connect_timeout_seconds)
-                if index > 0:
-                    self.stats["origin_failover"] += 1
-                    log.warning("VPS gốc chính không nối được, "
-                                "kết nối mới chuyển sang dự phòng %s:%d", host, port)
-                    self._alert("origin_failover",
-                                "FW Đậu Thần: VPS gốc chính không nối "
-                                "được, đã chuyển kết nối mới sang máy "
-                                "dự phòng.")
-                return reader, writer
-            except (OSError, asyncio.TimeoutError):
-                continue
+            for attempt in range(2):
+                try:
+                    reader, writer = await asyncio.wait_for(
+                        asyncio.open_connection(host, port),
+                        self.cfg.origin_connect_timeout_seconds)
+                    if index > 0:
+                        self.stats["origin_failover"] += 1
+                        log.warning("VPS gốc chính không nối được, "
+                                    "kết nối mới chuyển sang dự phòng %s:%d", host, port)
+                        self._alert("origin_failover",
+                                    "FW Đậu Thần: VPS gốc chính không nối "
+                                    "được, đã chuyển kết nối mới sang máy "
+                                    "dự phòng.")
+                    return reader, writer
+                except (OSError, asyncio.TimeoutError):
+                    if attempt == 0:
+                        await asyncio.sleep(0.3)
+                    continue
         return None, None
 
     async def handle(self, reader: asyncio.StreamReader,
@@ -1233,7 +1240,7 @@ class Firewall:
             try:
                 while True:
                     try:
-                        data = await asyncio.wait_for(src.read(64 * 1024), 5)
+                        data = await asyncio.wait_for(src.read(256 * 1024), 5)
                     except asyncio.TimeoutError:
                         if idle_limit > 0 and \
                                 time.monotonic() - last_activity[0] > idle_limit:
@@ -1253,11 +1260,15 @@ class Firewall:
                         if conn is not None:
                             conn["bytes_down"] += len(data)
                     dst.write(data)
-                    try:
-                        await asyncio.wait_for(
-                            dst.drain(), self.cfg.drain_timeout_seconds)
-                    except asyncio.TimeoutError:
-                        return "slow_read"
+                    # Chỉ chờ xả khi bộ đệm phình quá 512KB: tải data
+                    # (TaiData vài MB) không bị khựng theo từng chunk,
+                    # client đọc chậm vẫn bị drain_timeout cắt.
+                    if dst.transport.get_write_buffer_size() > 512 * 1024:
+                        try:
+                            await asyncio.wait_for(
+                                dst.drain(), self.cfg.drain_timeout_seconds)
+                        except asyncio.TimeoutError:
+                            return "slow_read"
             except (ConnectionError, asyncio.CancelledError):
                 return "closed"
             finally:
@@ -1950,16 +1961,22 @@ class Firewall:
                     self.cfg.origin_health_check_seconds:
                 await self.check_origin_health()
             self.write_status()
+            health = self.origin_health or {}
+            origin_state = ("chưa kiểm" if health.get("up") is None else
+                            f"sống {health.get('latency_ms')}ms"
+                            if health.get("up") else "CHẾT")
             log.info("Đang online qua FW: %d | tổng kết nối: %d | qua được: %d | "
                      "rác bị cắt: %d | vượt giới hạn: %d | flood gửi lên: %d | "
-                     "IP đang khóa: %d",
+                     "IP đang khóa: %d | gốc: %s | tải xuống %.1fMB, gửi lên %.1fMB",
                      self.total_active, self.stats["seen"], self.stats["accepted"],
                      self.stats["drop_junk"],
                      self.stats["drop_too_many_new"] + self.stats["drop_too_many_concurrent"]
                      + self.stats["drop_too_many_subnet_new"]
                      + self.stats["drop_too_many_subnet_concurrent"],
                      self.stats["drop_upload_flood"],
-                     len(self.guard.banned_until))
+                     len(self.guard.banned_until), origin_state,
+                     self.stats.get("bytes_down", 0) / 1048576,
+                     self.stats.get("bytes_up", 0) / 1048576)
 
 
 async def main() -> None:

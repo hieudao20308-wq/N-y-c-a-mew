@@ -25,6 +25,8 @@ Tùy chọn:
 - `MAX_CONNECTIONS_PER_IP=15`
 - `MAX_NEW_CONNECTIONS_PER_IP_PER_MINUTE=20`
 - `WHITELIST=` IP/CIDR admin, cách nhau dấu phẩy
+- `ORIGIN_HEALTH_CHECK_SECONDS=30` canh sức khỏe máy gốc (0 để tắt);
+  báo cáo đợt đánh + tổng kết ngày tự ghi vào thư mục state
 - `MAINTENANCE_WINDOWS=03:30-03:35` (để trống để tắt)
 - Cảnh báo: `ALERT_WEBHOOK_URL`, hoặc `ALERT_EMAIL_TO` +
   `ALERT_SMTP_USER` + `ALERT_SMTP_PASSWORD`, hoặc

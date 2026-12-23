@@ -42,21 +42,11 @@ def state_dir():
     return Path("/tmp")
 
 
-def main():
-    origin_host = os.environ.get("ORIGIN_HOST", "").strip()
-    if not origin_host:
-        print("THIẾU ORIGIN_HOST: điền IP/domain server gốc trong biến môi trường",
-              file=sys.stderr, flush=True)
-        return 2
-
-    # Altare (GitHub runtime) tự cấp PORT và chỉ route cổng đó ra ngoài,
-    # nên PORT phải thắng LISTEN_PORT cũ còn sót trong biến môi trường.
-    listen_port = env_int("PORT", env_int("LISTEN_PORT", 14445))
-    data = state_dir()
+def build_config(origin_host, listen_port, data):
     whitelist = [x.strip() for x in os.environ.get("WHITELIST", "").split(",")
                  if x.strip()]
     maintenance = os.environ.get("MAINTENANCE_WINDOWS", "03:30-03:35")
-    cfg = {
+    return {
         "listen_host": "0.0.0.0",
         "listen_port": listen_port,
         "origin_host": origin_host,
@@ -70,6 +60,12 @@ def main():
         "ban_file": str(data / "fw-bans.json"),
         "status_file": str(data / "fw-status.json"),
         "status_interval_seconds": 60,
+        # Canh sức khỏe máy gốc mặc định 30s: gốc chết/sống lại là
+        # cảnh báo ngay (trừ giờ bảo trì), log mỗi phút hiện độ trễ.
+        "origin_health_check_seconds": env_int(
+            "ORIGIN_HEALTH_CHECK_SECONDS", 30),
+        "attack_report_file": str(data / "fw-attack-report.jsonl"),
+        "daily_summary_file": str(data / "fw-daily-summary.jsonl"),
         "panel_enabled": False,
         "web_enabled": False,
         "maintenance_windows": [x.strip() for x in maintenance.split(",")
@@ -82,6 +78,20 @@ def main():
         "telegram_bot_token": os.environ.get("TELEGRAM_BOT_TOKEN", ""),
         "telegram_chat_id": os.environ.get("TELEGRAM_CHAT_ID", ""),
     }
+
+
+def main():
+    origin_host = os.environ.get("ORIGIN_HOST", "").strip()
+    if not origin_host:
+        print("THIẾU ORIGIN_HOST: điền IP/domain server gốc trong biến môi trường",
+              file=sys.stderr, flush=True)
+        return 2
+
+    # Altare (GitHub runtime) tự cấp PORT và chỉ route cổng đó ra ngoài,
+    # nên PORT phải thắng LISTEN_PORT cũ còn sót trong biến môi trường.
+    listen_port = env_int("PORT", env_int("LISTEN_PORT", 14445))
+    data = state_dir()
+    cfg = build_config(origin_host, listen_port, data)
     config_path = Path("/tmp/fw_config.json")
     config_path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
     os.chmod(config_path, 0o600)
