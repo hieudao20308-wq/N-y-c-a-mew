@@ -1136,6 +1136,18 @@ class Firewall:
             return None
         if head == HANDSHAKE:
             return head
+        if head == b"DTS":
+            # Byte chọn server: DTSV + version 01 + id 01/02, rồi
+            # handshake cũ. Sai version/id/handshake = rác.
+            try:
+                rest = await asyncio.wait_for(reader.readexactly(6), timeout)
+            except (asyncio.TimeoutError, asyncio.IncompleteReadError,
+                    ConnectionError):
+                return None
+            if rest[0:1] != b"V" or rest[1] != 1 or rest[2] not in (1, 2) \
+                    or rest[3:6] != HANDSHAKE:
+                return None
+            return head + rest
         if self.cfg.allow_websocket and head == b"GET":
             # WebGL: đọc nốt header HTTP, phải có Upgrade: websocket.
             try:
@@ -1148,6 +1160,13 @@ class Firewall:
             if len(header) > 64 * 1024:
                 return None
             if b"upgrade:" in header.lower() and b"websocket" in header.lower():
+                # ?sv=1|2 chọn server; không có sv = Server 1; sv sai cắt.
+                request_line = header.split(b"\r\n", 1)[0]
+                if b"sv=" in request_line:
+                    sv = request_line.split(b"sv=", 1)[1].split(b"&")[0] \
+                        .split(b" ")[0]
+                    if sv not in (b"1", b"2"):
+                        return None
                 return header
             return None
         if not self.cfg.strict_handshake and head[0] == HANDSHAKE[0]:
