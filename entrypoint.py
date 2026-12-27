@@ -54,6 +54,9 @@ def build_config(origin_host, listen_port, data):
         "proxy_protocol": env_bool("PROXY_PROTOCOL", False),
         "strict_handshake": True,
         "allow_websocket": True,
+        # Tran tong 4000 chia 2 worker = 2000/worker (truoc mac dinh 1000
+        # chia 2 = 500/worker, nghen quanh 500 nguoi).
+        "max_connections_total": env_int("MAX_CONNECTIONS_TOTAL", 4000),
         "max_connections_per_ip": env_int("MAX_CONNECTIONS_PER_IP", 15),
         "max_new_connections_per_ip_per_minute": env_int(
             "MAX_NEW_CONNECTIONS_PER_IP_PER_MINUTE", 20),
