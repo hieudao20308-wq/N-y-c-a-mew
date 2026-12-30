@@ -23,7 +23,7 @@ Tùy chọn:
 - `PROXY_PROTOCOL=false` — chỉ đặt `true` khi server gốc đã bật
   `fw.proxy.enabled=true` và tin IP của FW
 - `MAX_CONNECTIONS_PER_IP=15`
-- `MAX_NEW_CONNECTIONS_PER_IP_PER_MINUTE=20`
+- `MAX_NEW_CONNECTIONS_PER_IP_PER_MINUTE=60`
 - `WHITELIST=` IP/CIDR admin, cách nhau dấu phẩy
 - `ORIGIN_HEALTH_CHECK_SECONDS=30` canh sức khỏe máy gốc (0 để tắt);
   báo cáo đợt đánh + tổng kết ngày tự ghi vào thư mục state

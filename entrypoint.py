@@ -58,8 +58,11 @@ def build_config(origin_host, listen_port, data):
         # chia 2 = 500/worker, nghen quanh 500 nguoi).
         "max_connections_total": env_int("MAX_CONNECTIONS_TOTAL", 4000),
         "max_connections_per_ip": env_int("MAX_CONNECTIONS_PER_IP", 15),
+        # 60/phut/IP: client tu ket noi lai 12/phut o man hinh chon
+        # server + relog, tran 20 cu khoa nham nguoi choi that.
         "max_new_connections_per_ip_per_minute": env_int(
-            "MAX_NEW_CONNECTIONS_PER_IP_PER_MINUTE", 20),
+            "MAX_NEW_CONNECTIONS_PER_IP_PER_MINUTE", 60),
+        "violations_to_ban": env_int("VIOLATIONS_TO_BAN", 60),
         "ban_file": str(data / "fw-bans.json"),
         "status_file": str(data / "fw-status.json"),
         "status_interval_seconds": 60,

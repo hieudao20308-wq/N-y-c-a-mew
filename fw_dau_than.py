@@ -106,7 +106,13 @@ class Config:
     # bộ qua ban_file. 1 = một tiến trình như cũ.
     workers: int = 1
     max_connections_per_ip: int = 15  # 10 acc/IP o server + du 5 cho reconnect
-    max_new_connections_per_ip_per_minute: int = 20
+    # Client o man hinh chon server tu ket noi lai moi 5 giay (12/phut)
+    # khi chua noi duoc, relog lai mo them ket noi probe + login. Tran
+    # 20/phut cu (attack mode siet con 10) lam nguoi choi that relog
+    # binh thuong cham tran, tich vi pham roi bi khoa IP 5 phut
+    # (Love 2026-12-31: vao lan dau tai du lieu duoc, lan 2 mat ket
+    # noi). 60/phut van chan flood tu 1 IP, attack mode siet con 30.
+    max_new_connections_per_ip_per_minute: int = 60
     # Giới hạn theo dải mạng: chống botnet nhiều IP cùng một dải.
     # Để rộng tay vì mạng 4G CGNAT nhiều người chơi chung dải.
     max_connections_per_subnet: int = 100
@@ -122,7 +128,7 @@ class Config:
     idle_timeout_seconds: float = 0
     # Phá ngưỡng (kết nối rác / vượt giới hạn) đủ số lần trong cửa sổ
     # thì khóa IP tạm thời.
-    violations_to_ban: int = 30
+    violations_to_ban: int = 60
     violation_window_seconds: int = 60
     ban_seconds: int = 300
     first_packet_timeout_seconds: float = 5.0
@@ -499,26 +505,29 @@ class IpGuard:
             # tổng trần vẫn đúng cấu hình, không nhân đôi theo workers.
             per_worker = max(1, -(-value // max(1, self.cfg.workers)))
             return max(floor, per_worker // 2) if tighten else per_worker
+        # Vuot tran toc do/dong thoi chi cat ket noi nay, KHONG tinh
+        # vi pham khoa IP: client that tu ket noi lai moi 5 giay o man
+        # hinh chon server, tinh vi pham la relog binh thuong cung bi
+        # khoa (Love 2026-12-31). Khoa IP chi danh cho ket noi rac sai
+        # handshake, mo-dong ngay lien tuc va flood du lieu.
         if self.active[ip] >= limit(self.cfg.max_connections_per_ip, 2):
-            self._violation(ip, now)
             return "too_many_concurrent"
         window = self.new_conn[ip]
         while window and window[0] <= now - 60:
             window.popleft()
+        # Tran 60 siet mot nua con 30/phut, tren muc tu ket noi lai
+        # 12/phut cua client + relog, nguoi choi that khong cham tran.
         if len(window) >= limit(
                 self.cfg.max_new_connections_per_ip_per_minute, 5):
-            self._violation(ip, now)
             return "too_many_new"
         if self.active_subnet[subnet] >= limit(
                 self.cfg.max_connections_per_subnet, 10):
-            self._violation(ip, now)
             return "too_many_subnet_concurrent"
         subnet_window = self.new_conn_subnet[subnet]
         while subnet_window and subnet_window[0] <= now - 60:
             subnet_window.popleft()
         if len(subnet_window) >= limit(
                 self.cfg.max_new_connections_per_subnet_per_minute, 20):
-            self._violation(ip, now)
             return "too_many_subnet_new"
         window.append(now)
         subnet_window.append(now)
